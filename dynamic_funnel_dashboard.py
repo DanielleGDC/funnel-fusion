@@ -3,6 +3,7 @@ import pandas as pd
 import duckdb
 import io
 import plotly.graph_objects as go
+import re
 
 st.set_page_config(layout="wide")
 st.title("Internal Link Analysis")
@@ -53,6 +54,171 @@ def to_sql_str_list(items):
     """
     escaped = ["'" + str(i).replace("'", "''") + "'" for i in items]
     return "(" + ", ".join(escaped) + ")"
+
+
+GENERIC_ANCHORS = {
+    "click here",
+    "learn more",
+    "read more",
+    "more",
+    "here",
+    "this",
+    "link",
+    "visit",
+    "see more",
+    "view more",
+    "details",
+    "page",
+    "website",
+    "article",
+    "post",
+    "blog",
+    "product",
+    "solution",
+    "case study",
+    "guide",
+    "resources",
+}
+
+STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "your",
+    "you",
+    "our",
+    "are",
+    "was",
+    "were",
+    "into",
+    "about",
+    "over",
+    "under",
+    "how",
+    "what",
+    "when",
+    "where",
+    "why",
+    "who",
+    "will",
+    "can",
+    "all",
+    "any",
+    "not",
+}
+
+
+def normalize_anchor_text(text):
+    if pd.isna(text):
+        return ""
+    return str(text).strip().lower()
+
+
+def extract_topic_keywords(topic, extra_terms):
+    tokens = re.split(r"[^a-z0-9]+", str(topic).lower())
+    base = {token for token in tokens if len(token) >= 3 and token not in STOPWORDS}
+    return sorted(base | set(extra_terms))
+
+
+def build_keyword_map(pages_df, extra_terms):
+    if pages_df.empty or "URL" not in pages_df.columns:
+        return {}
+    pages_unique = pages_df[["URL"] + (["Topic"] if "Topic" in pages_df.columns else [])]
+    pages_unique = pages_unique.drop_duplicates("URL")
+    keyword_map = {}
+    for _, row in pages_unique.iterrows():
+        keyword_map[row["URL"]] = extract_topic_keywords(row.get("Topic", ""), extra_terms)
+    return keyword_map
+
+
+def flag_anchor_mismatches(anchors_df, keyword_map):
+    if anchors_df.empty or "ToURL" not in anchors_df.columns:
+        return pd.DataFrame()
+    mismatch_df = anchors_df.copy()
+    mismatch_df["AnchorNorm"] = mismatch_df["Anchor Text"].apply(normalize_anchor_text)
+    mismatch_df["ExpectedKeywords"] = mismatch_df["ToURL"].map(keyword_map)
+    mismatch_df["HasKeywords"] = mismatch_df["ExpectedKeywords"].apply(bool)
+    mismatch_df["MatchesKeyword"] = False
+
+    for url, idx in mismatch_df.groupby("ToURL").groups.items():
+        expected = keyword_map.get(url, [])
+        if expected:
+            pattern = r"\b(" + "|".join(map(re.escape, expected)) + r")\b"
+            mismatch_df.loc[idx, "MatchesKeyword"] = mismatch_df.loc[
+                idx, "AnchorNorm"
+            ].str.contains(pattern, regex=True)
+
+    mismatch_df["MismatchReason"] = ""
+    missing_mask = mismatch_df["AnchorNorm"] == ""
+    mismatch_df.loc[missing_mask, "MismatchReason"] = "Missing anchor text"
+
+    generic_mask = mismatch_df["AnchorNorm"].isin(GENERIC_ANCHORS) & ~missing_mask
+    mismatch_df.loc[generic_mask, "MismatchReason"] = "Generic anchor"
+
+    off_topic_mask = (
+        mismatch_df["HasKeywords"]
+        & ~mismatch_df["MatchesKeyword"]
+        & ~missing_mask
+        & ~generic_mask
+    )
+    mismatch_df.loc[off_topic_mask, "MismatchReason"] = "No topic keyword match"
+    mismatch_df["IsMismatch"] = mismatch_df["MismatchReason"] != ""
+    return mismatch_df
+
+
+def summarize_mismatches(mismatch_df, pages_df):
+    if mismatch_df.empty:
+        return pd.DataFrame()
+    summary = (
+        mismatch_df.groupby("ToURL")
+        .agg(
+            TotalInbound=("AnchorNorm", "size"),
+            FlaggedAnchors=("IsMismatch", "sum"),
+            GenericOrMissing=(
+                "MismatchReason",
+                lambda s: s.isin(["Missing anchor text", "Generic anchor"]).sum(),
+            ),
+            OffTopic=(
+                "MismatchReason",
+                lambda s: (s == "No topic keyword match").sum(),
+            ),
+        )
+        .reset_index()
+        .rename(columns={"ToURL": "URL"})
+    )
+    summary["FlaggedRate"] = summary["FlaggedAnchors"] / summary["TotalInbound"]
+
+    meta_cols = ["URL"]
+    for col in ["Funnel", "Topic", "Geo"]:
+        if col in pages_df.columns:
+            meta_cols.append(col)
+    pages_meta = pages_df[meta_cols].drop_duplicates("URL")
+    return pages_meta.merge(summary, on="URL", how="right")
+
+
+def build_anchor_density_table(anchors_df, selected_url):
+    if anchors_df.empty:
+        return pd.DataFrame()
+    subset = anchors_df[anchors_df["ToURL"] == selected_url].copy()
+    if subset.empty:
+        return pd.DataFrame()
+    subset["Anchor Display"] = subset["Anchor Text"].apply(
+        lambda text: text if pd.notna(text) and str(text).strip() != "" else "(blank)"
+    )
+    density_df = (
+        subset.groupby("Anchor Display")
+        .size()
+        .reset_index(name="Count")
+        .sort_values("Count", ascending=False, kind="mergesort")
+    )
+    total = density_df["Count"].sum()
+    density_df["Density"] = density_df["Count"] / total
+    density_df["Density"] = density_df["Density"].map(lambda x: f"{x:.1%}")
+    return density_df.rename(columns={"Anchor Display": "Anchor Text"})
 
 
 # ---------------- Upload Interface ----------------
@@ -216,19 +382,124 @@ if pages_file and anchors_file:
             )
             gap_df["InboundLinks"] = gap_df["InboundLinks"].fillna(0).astype(int)
 
+            band_bins = [-1, 0, 5, 10, 20, 40, float("inf")]
+            band_labels = ["0", "1-5", "6-10", "11-20", "21-40", "41+"]
+            gap_df["Link Band"] = pd.cut(
+                gap_df["InboundLinks"], bins=band_bins, labels=band_labels
+            )
+
             max_links = int(gap_df["InboundLinks"].max()) if not gap_df.empty else 0
             threshold = st.slider("Maximum Inbound Links", 0, max_links, max_links)
 
             filtered = gap_df[
                 gap_df["InboundLinks"] <= threshold
-            ][["URL", "Funnel", "Topic", "Geo", "InboundLinks"]]
+            ][["URL", "Funnel", "Topic", "Geo", "InboundLinks", "Link Band"]]
 
-            st.dataframe(filtered)
+            band_colors = {
+                "1-5": "#fff3bf",
+                "6-10": "#ffd8a8",
+                "11-20": "#ffc9c9",
+                "21-40": "#ffb4b4",
+            }
+
+            def highlight_link_band(row):
+                color = band_colors.get(row["Link Band"], "")
+                if color:
+                    return [f"background-color: {color}"] * len(row)
+                return [""] * len(row)
+
+            st.caption(
+                "Highlight bands: 1-5 (light yellow), 6-10 (light orange), "
+                "11-20 (light red), 21-40 (red)."
+            )
+            st.dataframe(
+                filtered.style.apply(highlight_link_band, axis=1),
+                use_container_width=True,
+            )
             st.download_button(
                 "📥 Download Gap Results",
                 filtered.to_csv(index=False),
                 file_name="gap_analysis.csv",
             )
+
+            mismatch_df = pd.DataFrame()
+
+            with st.expander("⚠️ Potentially Wrong Anchors (heuristic)"):
+                st.caption(
+                    "Flags anchors that are missing, generic, or do not match "
+                    "Topic keywords for the target page."
+                )
+                extra_terms_raw = st.text_input(
+                    "Additional expected keywords (comma-separated)",
+                    value="",
+                    help=(
+                        "Use this to add brand or product terms that should count "
+                        "as relevant anchors."
+                    ),
+                )
+                min_links = st.number_input(
+                    "Minimum inbound links",
+                    min_value=1,
+                    value=3,
+                    step=1,
+                )
+                min_rate = st.slider(
+                    "Minimum flagged rate",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.5,
+                    step=0.05,
+                    format="%.0f%%",
+                )
+
+                extra_terms = [
+                    term.strip().lower()
+                    for term in extra_terms_raw.split(",")
+                    if term.strip()
+                ]
+                keyword_map = build_keyword_map(pages_df, extra_terms)
+                mismatch_df = flag_anchor_mismatches(anchors_df, keyword_map)
+                mismatch_summary = summarize_mismatches(mismatch_df, pages_df)
+
+                if mismatch_summary.empty:
+                    st.write("No anchors available to evaluate.")
+                else:
+                    flagged_pages = mismatch_summary[
+                        (mismatch_summary["TotalInbound"] >= min_links)
+                        & (mismatch_summary["FlaggedRate"] >= min_rate)
+                    ].sort_values(
+                        ["FlaggedRate", "TotalInbound"], ascending=[False, False]
+                    )
+
+                    if flagged_pages.empty:
+                        st.write("No pages met the current thresholds.")
+                    else:
+                        display_cols = [
+                            "URL",
+                            "Funnel",
+                            "Topic",
+                            "Geo",
+                            "TotalInbound",
+                            "FlaggedAnchors",
+                            "FlaggedRate",
+                            "GenericOrMissing",
+                            "OffTopic",
+                        ]
+                        display_df = flagged_pages.copy()
+                        display_df["FlaggedRate"] = display_df["FlaggedRate"].map(
+                            lambda x: f"{x:.1%}"
+                        )
+                        display_cols = [
+                            col for col in display_cols if col in display_df.columns
+                        ]
+                        st.dataframe(
+                            display_df[display_cols], use_container_width=True
+                        )
+                        st.download_button(
+                            "📥 Download Flagged Anchor Summary",
+                            flagged_pages.to_csv(index=False),
+                            file_name="flagged_anchor_summary.csv",
+                        )
 
             if not filtered.empty:
                 st.subheader("🔗 Inbound Link Details")
@@ -242,6 +513,48 @@ if pages_file and anchors_file:
                     ][["FromURL", "Anchor Text", "Link Position"]]
                     st.write(f"Inbound links pointing to `{selected_url}`:")
                     st.dataframe(link_details)
+
+                    st.subheader("📌 Anchor Density (percent of inbound anchors)")
+                    density_df = build_anchor_density_table(
+                        anchors_df, selected_url
+                    )
+                    if density_df.empty:
+                        st.write("No anchors available to summarize.")
+                    else:
+                        st.dataframe(density_df, use_container_width=True)
+                        st.download_button(
+                            "📥 Download Anchor Density",
+                            density_df.to_csv(index=False),
+                            file_name="anchor_density.csv",
+                        )
+
+                    if not mismatch_df.empty:
+                        flagged_for_page = mismatch_df[
+                            (mismatch_df["ToURL"] == selected_url)
+                            & (mismatch_df["IsMismatch"])
+                        ][
+                            [
+                                "FromURL",
+                                "Anchor Text",
+                                "Link Position",
+                                "MismatchReason",
+                            ]
+                        ]
+                        st.subheader("⚠️ Potentially Wrong Anchors for This Page")
+                        if flagged_for_page.empty:
+                            st.write(
+                                "No anchors were flagged for this page using the "
+                                "current heuristic."
+                            )
+                        else:
+                            st.dataframe(
+                                flagged_for_page, use_container_width=True
+                            )
+                            st.download_button(
+                                "📥 Download Flagged Anchors",
+                                flagged_for_page.to_csv(index=False),
+                                file_name="flagged_anchors.csv",
+                            )
 
     # -------------- Tab 2: Funnel Flow Sankey --------------
     with tabs[1]:
